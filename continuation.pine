@@ -322,7 +322,31 @@ sessionAllowed = f_session_allowed()
 // 1m Continuation IFVG Engine
 //==================================================
 
+// Feed highs directly and lows negated. The last level is the nearest
+// outstanding pivot. Consume breaks even outside sessions and pullbacks.
+f_take_swing(array<float> levels, float price) =>
+    bool swept = false
+    while array.size(levels) > 0 and price > array.last(levels)
+        array.pop(levels)
+        swept := true
+    if price[1] > price[2] and price[1] > price
+        array.push(levels, price[1])
+    swept
+
 f_engine(_bias, _sessionAllowed) =>
+    var array<float> liveHighs = array.new_float()
+    var array<float> liveLows = array.new_float()
+    bool tookHigh = f_take_swing(liveHighs, high)
+    bool tookLow = f_take_swing(liveLows, -low)
+
+    // Snapshot the window before processing the possible trigger candle.
+    var bool seenHigh = false
+    var bool seenLow = false
+    var bool highByTrough = false
+    var bool lowByPeak = false
+    bool longSweepOK = highByTrough
+    bool shortSweepOK = lowByPeak
+
     var bool inPullbackBull = false
     var bool inPullbackBear = false
 
@@ -434,6 +458,9 @@ f_engine(_bias, _sessionAllowed) =>
 
             if enteredBullAligned and not legUsedBull
                 inPullbackBull := true
+                longSweepOK := false
+                seenHigh := tookHigh
+                highByTrough := tookHigh
 
                 retrHighBull := runHigh
                 retrLowBull := low
@@ -443,6 +470,10 @@ f_engine(_bias, _sessionAllowed) =>
 
         if inPullbackBull
             inLeg := true
+
+            seenHigh := seenHigh or tookHigh
+            if low < retrLowBull
+                highByTrough := seenHigh
 
             retrLowBull := na(retrLowBull) ? low : math.min(retrLowBull, low)
 
@@ -475,16 +506,18 @@ f_engine(_bias, _sessionAllowed) =>
                 reqCloseAbove = f_array_max_float(oppBearUpper)
 
                 if not na(reqCloseAbove) and close > reqCloseAbove
-                    longTrig := true
-                    legUsedBull := true
+                    // Retire this inversion even if it failed the sweep gate.
+                    if longSweepOK
+                        longTrig := true
+                        legUsedBull := true
 
-                    entry := close
+                        entry := close
 
-                    sl := retrBodyLowBull - point
+                        sl := retrBodyLowBull - point
 
-                    risk = entry - sl
+                        risk = entry - sl
 
-                    tp := risk > 0 ? entry + risk * rewardRisk : na
+                        tp := risk > 0 ? entry + risk * rewardRisk : na
 
                     inPullbackBull := false
 
@@ -520,6 +553,9 @@ f_engine(_bias, _sessionAllowed) =>
 
             if enteredBearAligned and not legUsedBear
                 inPullbackBear := true
+                shortSweepOK := false
+                seenLow := tookLow
+                lowByPeak := tookLow
 
                 retrLowBear := runLow
                 retrHighBear := high
@@ -529,6 +565,10 @@ f_engine(_bias, _sessionAllowed) =>
 
         if inPullbackBear
             inLeg := true
+
+            seenLow := seenLow or tookLow
+            if high > retrHighBear
+                lowByPeak := seenLow
 
             retrHighBear := na(retrHighBear) ? high : math.max(retrHighBear, high)
 
@@ -561,16 +601,18 @@ f_engine(_bias, _sessionAllowed) =>
                 reqCloseBelow = f_array_min_float(oppBullLower)
 
                 if not na(reqCloseBelow) and close < reqCloseBelow
-                    shortTrig := true
-                    legUsedBear := true
+                    // Retire this inversion even if it failed the sweep gate.
+                    if shortSweepOK
+                        shortTrig := true
+                        legUsedBear := true
 
-                    entry := close
+                        entry := close
 
-                    sl := retrBodyHighBear + point
+                        sl := retrBodyHighBear + point
 
-                    risk = sl - entry
+                        risk = sl - entry
 
-                    tp := risk > 0 ? entry - risk * rewardRisk : na
+                        tp := risk > 0 ? entry - risk * rewardRisk : na
 
                     inPullbackBear := false
 
