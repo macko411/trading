@@ -23,6 +23,26 @@ A TradingView Pine Script v6 strategy for studying one-minute inverse fair value
 | 5m Choppiness Index | Below 55 |
 | Sessions | London 03:00–12:00 and New York 08:00–17:00 in fixed GMT+0. Asia disabled |
 
+## Mandatory one-minute sweep
+
+A long needs a wick strictly above an unswept swing high. A short needs a wick strictly below an unswept swing low. The middle candle must exceed both neighbors in the relevant direction. A swing becomes available after the right neighbor completes. No close beyond the level or reversal is required.
+
+The engine tracks all confirmed swings in loaded one-minute history, including those formed before the pullback. Every first break consumes all crossed levels, even outside trading sessions or during a different bias. Equal touches leave levels available.
+
+Count sweeps from the first pullback candle through the first occurrence of the deepest wick before the inversion candle (lowest low for longs, highest high for shorts). Both endpoints count. The trigger candle cannot supply the sweep. A later sweep qualifies only if the pullback subsequently makes a strictly deeper extreme before the trigger. A rejected inversion ends that pullback without placing an order.
+
+### Replay checks
+
+Keep other filters passing and test on a one-minute chart. Reverse highs and lows for shorts.
+
+| Long scenario | Expected sweep gate |
+| --- | --- |
+| Highs 99, 101, 100 form a swing. Price reaches exactly 101. | Block |
+| First move above 101 occurs on the pullback low candle. | Pass |
+| Price already exceeded 101 before the pullback and crosses it again without a new swing. | Block |
+| First break occurs after the low and no deeper low follows. | Block |
+| First break occurs only on the inversion candle. | Block |
+
 ## Check a chart export
 
 Use Python 3.12 with the standard library. Run from this directory.
@@ -47,7 +67,7 @@ The checker verifies internal consistency only. It cannot detect missing signals
 ## Behaviors to investigate
 
 - The engine stores new gaps before testing intersection. A formation candle can touch its own boundary. Compare this with requiring a later retest.
-- A trigger marks its directional leg used before the final filters run. A rejected trigger can therefore block another attempt until bias changes.
+- A sweep-qualified trigger marks its directional leg used before the final filters run. A rejected trigger can therefore block another attempt until bias changes.
 - A setup in the London and New York overlap consumes both allowances. Session times use a fixed offset, without seasonal clock changes.
 - The ATR requests lack the previous-bar offset used for bias and CHOP. Compare live readings with reloaded history around five-minute boundaries.
 - Sizing divides the equity budget by the planned price distance. It omits contract multipliers, currency conversion and lot increments. Actual fills can differ from the signal close. The default 1% input cannot guarantee a maximum realized loss.
