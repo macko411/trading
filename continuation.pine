@@ -1,0 +1,828 @@
+//@version=6
+strategy("Continuation IFVG Strategy - Dual Bias BB CHOP", overlay=true, pyramiding=0, initial_capital=10000, calc_on_order_fills=true, calc_on_every_tick=false, commission_type=strategy.commission.percent, commission_value=0, max_lines_count=500, max_labels_count=500)
+
+//==================================================
+// Inputs
+//==================================================
+
+riskPct = input.float(1.0, "Risk % of Equity", minval=0.1, step=0.1)
+rewardRisk = input.float(1.5, "Reward-to-Risk Ratio", minval=0.1, step=0.1)
+
+showMarkers = input.bool(true, "Show Trade Markings")
+showRecentDrawings = input.bool(true, "Show Recent Extended Drawings")
+lineBarsForward = input.int(20, "Line Length (Bars)", minval=5, maxval=300)
+
+use1m = input.bool(true, "Use 1m")
+
+//==================================================
+// ATR Filter Inputs
+//==================================================
+
+useATRBaseline = input.bool(true, "Enable ATR Baseline Filter", group="ATR Filters")
+useATRSpike = input.bool(true, "Enable ATR Spike Filter", group="ATR Filters")
+
+atrLen = input.int(14, "ATR Length", minval=1, group="ATR Filters")
+atrBaseLen = input.int(14, "ATR Baseline Length", minval=1, group="ATR Filters")
+atrTrendMult = input.float(0.75, "ATR Baseline Multiplier", minval=0.1, step=0.05, group="ATR Filters")
+atrSpikeLimit = input.float(3.5, "ATR Spike Limit", minval=0.5, step=0.1, group="ATR Filters")
+
+//==================================================
+// Bollinger Band Filter Inputs
+//==================================================
+
+useBBExpansion = input.bool(true, "Enable BB Expansion Filter", group="Bollinger Band Filter")
+
+bbTF = input.timeframe("5", "BB Timeframe", group="Bollinger Band Filter")
+
+bbLen = input.int(20, "BB Length", minval=2, group="Bollinger Band Filter")
+
+bbMult = input.float(2.0, "BB Standard Deviation", minval=0.1, step=0.1, group="Bollinger Band Filter")
+
+bbExpansionPct = input.float(2.0, "Minimum BB Expansion %", minval=0.0, step=0.5, group="Bollinger Band Filter")
+
+bbConsecutive = input.int(1, "Consecutive Expanding Candles", minval=1, maxval=10, group="Bollinger Band Filter")
+
+//==================================================
+// CHOP Filter Inputs
+//==================================================
+
+useChop = input.bool(true, "Enable 5m CHOP", group="Sideways filter")
+
+chopLen = input.int(14, "CHOP Length", minval=2, maxval=200, group="Sideways filter")
+
+chopMax = input.float(55.0, "Maximum CHOP Threshold", minval=0.0, maxval=100.0, step=0.5, group="Sideways filter")
+
+//==================================================
+// Session Filter Inputs
+//==================================================
+
+sessionTz = input.string("GMT+0", "Session Timezone (UTC/GMT)", options=["GMT-12", "GMT-11", "GMT-10", "GMT-9", "GMT-8", "GMT-7", "GMT-6", "GMT-5", "GMT-4", "GMT-3", "GMT-2", "GMT-1", "GMT+0", "GMT+1", "GMT+2", "GMT+3", "GMT+4", "GMT+5", "GMT+6", "GMT+7", "GMT+8", "GMT+9", "GMT+10", "GMT+11", "GMT+12", "GMT+13", "GMT+14"])
+
+useLondon = input.bool(true, "Enable London Session")
+londonSess = input.session("0300-1200", "London Session")
+
+useNewYork = input.bool(true, "Enable New York Session")
+newYorkSess = input.session("0800-1700", "New York Session")
+
+useAsia = input.bool(false, "Enable Asian Session")
+asiaSess = input.session("1900-0000", "Asian Session")
+
+//==================================================
+// 15m & 5m Directional Bias
+//==================================================
+
+f_bias_pos() =>
+    fastLength = 8
+    slowLength = 16
+    signalLength = 11
+    rsiLength = 10
+    oversold = 49.0
+    overbought = 51.0
+
+    fastMA = ta.ema(close, fastLength)
+    slowMA = ta.ema(close, slowLength)
+
+    macd = fastMA - slowMA
+    signal = ta.sma(macd, signalLength)
+
+    xRSI = ta.rsi(close, rsiLength)
+
+    var int pos = 0
+
+    pos := xRSI > overbought and signal < macd ? 1 : xRSI < oversold and signal > macd ? -1 : nz(pos[1], 0)
+
+    pos
+
+// Confirmed higher-timeframe bias.
+
+f_bias_confirmed() =>
+    int pos = f_bias_pos()
+    pos[1]
+
+// Calculate both directional biases.
+
+bias15 = request.security(syminfo.tickerid, "15", f_bias_confirmed(), barmerge.gaps_off, barmerge.lookahead_on)
+
+bias5 = request.security(syminfo.tickerid, "5", f_bias_confirmed(), barmerge.gaps_off, barmerge.lookahead_on)
+
+// Both biases must agree.
+// 1 = Bullish
+// -1 = Bearish
+// 0 = No alignment
+
+int alignedBias = bias15 == 1 and bias5 == 1 ? 1 : bias15 == -1 and bias5 == -1 ? -1 : 0
+
+plot(bias15, "15m Bias", display=display.data_window)
+plot(bias5, "5m Bias", display=display.data_window)
+plot(alignedBias, "Aligned Bias", display=display.data_window)
+
+//==================================================
+// Bollinger Band Expansion
+//==================================================
+
+f_bb_stats() =>
+    float basis = ta.sma(close, bbLen)
+
+    float dev = bbMult * ta.stdev(close, bbLen)
+
+    float width = math.abs(basis) > 0 ? 2.0 * dev / math.abs(basis) : na
+
+    float expansion = not na(width) and not na(width[1]) and width[1] > 0 ? (width / width[1] - 1.0) * 100.0 : na
+
+    bool expanding = not na(expansion) and expansion > 0 and expansion >= bbExpansionPct
+
+    var int streak = 0
+
+    streak := expanding ? nz(streak[1], 0) + 1 : 0
+
+    [expansion, streak]
+
+f_bb_confirmed() =>
+    [expansion, streak] = f_bb_stats()
+    [expansion[1], streak[1]]
+
+if useBBExpansion and timeframe.in_seconds(bbTF) < timeframe.in_seconds()
+    runtime.error("BB timeframe must be at least the chart timeframe. Use a 1-minute chart.")
+
+[localBBExpansion, localBBStreak] = f_bb_stats()
+
+[htfBBExpansion, htfBBStreak] = request.security(syminfo.tickerid, bbTF, f_bb_confirmed(), barmerge.gaps_off, barmerge.lookahead_on)
+
+bool bbSameTF = timeframe.in_seconds(bbTF) == timeframe.in_seconds()
+
+float bbExpansion = bbSameTF ? localBBExpansion : htfBBExpansion
+
+int bbStreak = bbSameTF ? localBBStreak : htfBBStreak
+
+bool bbExpansionFilter = not useBBExpansion or (not na(bbExpansion) and bbStreak >= bbConsecutive and (not bbSameTF or barstate.isconfirmed))
+
+//==================================================
+// ATR Filters - 5 Minute
+//==================================================
+
+atrValue5 = request.security(syminfo.tickerid, "5", ta.atr(atrLen), barmerge.gaps_off, barmerge.lookahead_off)
+
+atrBaseline5 = request.security(syminfo.tickerid, "5", ta.sma(ta.atr(atrLen), atrBaseLen), barmerge.gaps_off, barmerge.lookahead_off)
+
+// Minimum volatility filter.
+
+atrTrendFilter = not useATRBaseline or (not na(atrValue5) and not na(atrBaseline5) and atrValue5 >= atrBaseline5 * atrTrendMult)
+
+// Maximum volatility filter.
+
+atrSpikeFilter = not useATRSpike or (not na(atrValue5) and not na(atrBaseline5) and atrBaseline5 > 0 and atrValue5 / atrBaseline5 < atrSpikeLimit)
+
+//==================================================
+// 5m Choppiness Index - Sideways Market Filter
+//==================================================
+
+f_chop5() =>
+    float span = ta.highest(high, chopLen) - ta.lowest(low, chopLen)
+
+    float travel = math.sum(ta.tr(true), chopLen)
+
+    float ci = span > 0 and travel > 0 ? 100.0 * math.log10(travel / span) / math.log10(chopLen) : na
+
+    ci[1]
+
+// Use confirmed 5m CHOP values.
+
+chop5 = request.security(syminfo.tickerid, "5", f_chop5(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on)
+
+// Block sideways market conditions.
+
+chopPass = not useChop or (not na(chop5) and chop5 < chopMax)
+
+//==================================================
+// Combined Entry Filters
+//==================================================
+
+atrEntryFilter = atrTrendFilter and atrSpikeFilter and bbExpansionFilter and chopPass
+
+//==================================================
+// Data Window Diagnostics
+//==================================================
+
+plot(atrValue5, "5m ATR", display=display.data_window)
+
+plot(atrBaseline5, "5m ATR Baseline", display=display.data_window)
+
+plot(atrTrendFilter ? 1 : 0, "ATR Baseline Pass", display=display.data_window)
+
+plot(atrSpikeFilter ? 1 : 0, "ATR Spike Pass", display=display.data_window)
+
+plot(bbExpansion, "BB Expansion %", display=display.data_window)
+
+plot(bbStreak, "BB Expanding Candle Streak", display=display.data_window)
+
+plot(bbExpansionFilter ? 1 : 0, "BB Filter Pass", display=display.data_window)
+
+plot(chop5, "Confirmed 5m CHOP", display=display.data_window)
+
+plot(chopPass ? 1 : 0, "CHOP Filter Pass", display=display.data_window)
+
+plot(atrEntryFilter ? 1 : 0, "All Volatility Filters Pass", display=display.data_window)
+
+//==================================================
+// Helper Functions
+//==================================================
+
+f_bull_fvg() =>
+    high[2] < low
+
+f_bear_fvg() =>
+    low[2] > high
+
+f_bull_lower() =>
+    high[2]
+
+f_bull_upper() =>
+    low
+
+f_bear_lower() =>
+    high
+
+f_bear_upper() =>
+    low[2]
+
+f_bar_enters_zone(_lower, _upper) =>
+    high >= _lower and low <= _upper
+
+//==================================================
+// Position Sizing
+//==================================================
+
+f_qty_from_risk(_entry, _sl) =>
+    riskCash = strategy.equity * (riskPct / 100.0)
+
+    riskPerUnit = math.abs(_entry - _sl)
+
+    qty = riskPerUnit > 0 ? riskCash / riskPerUnit : 0.0
+
+    qty
+
+//==================================================
+// Array Helpers
+//==================================================
+
+f_array_max_float(_arr) =>
+    int sz = array.size(_arr)
+    float result = na
+
+    if sz > 0
+        result := array.get(_arr, 0)
+
+        if sz > 1
+            for i = 1 to sz - 1
+                result := math.max(result, array.get(_arr, i))
+
+    result
+
+f_array_min_float(_arr) =>
+    int sz = array.size(_arr)
+    float result = na
+
+    if sz > 0
+        result := array.get(_arr, 0)
+
+        if sz > 1
+            for i = 1 to sz - 1
+                result := math.min(result, array.get(_arr, i))
+
+    result
+
+//==================================================
+// Session Helper
+//==================================================
+
+f_session_allowed() =>
+    _inLondon = useLondon and not na(time(timeframe.period, londonSess, sessionTz))
+
+    _inNewYork = useNewYork and not na(time(timeframe.period, newYorkSess, sessionTz))
+
+    _inAsia = useAsia and not na(time(timeframe.period, asiaSess, sessionTz))
+
+    _anySessionEnabled = useLondon or useNewYork or useAsia
+
+    _anySessionEnabled ? (_inLondon or _inNewYork or _inAsia) : true
+
+//==================================================
+// Session Logic
+//==================================================
+
+inLondon = useLondon and not na(time(timeframe.period, londonSess, sessionTz))
+
+inNewYork = useNewYork and not na(time(timeframe.period, newYorkSess, sessionTz))
+
+inAsia = useAsia and not na(time(timeframe.period, asiaSess, sessionTz))
+
+sessionAllowed = f_session_allowed()
+
+//==================================================
+// 1m Continuation IFVG Engine
+//==================================================
+
+f_engine(_bias, _sessionAllowed) =>
+    var bool inPullbackBull = false
+    var bool inPullbackBear = false
+
+    var float runHigh = na
+    var float runLow = na
+
+    var float retrHighBull = na
+    var float retrLowBull = na
+
+    var float retrHighBear = na
+    var float retrLowBear = na
+
+    var float retrBodyLowBull = na
+    var float retrBodyHighBear = na
+
+    var bullAlignedLower = array.new_float()
+    var bullAlignedUpper = array.new_float()
+
+    var bearAlignedLower = array.new_float()
+    var bearAlignedUpper = array.new_float()
+
+    var oppBearUpper = array.new_float()
+    var oppBullLower = array.new_float()
+
+    var bool legUsedBull = false
+    var bool legUsedBear = false
+
+    bool newBullFVG = f_bull_fvg()
+    bool newBearFVG = f_bear_fvg()
+
+    bool longTrig = false
+    bool shortTrig = false
+    bool inLeg = false
+
+    float entry = na
+    float sl = na
+    float tp = na
+
+    float point = syminfo.mintick
+
+    float bodyLow = math.min(open, close)
+    float bodyHigh = math.max(open, close)
+
+    biasChanged = _bias != nz(_bias[1], 0)
+
+    //==================================================
+    // Reset on Directional Bias Change
+    //==================================================
+
+    if biasChanged
+        inPullbackBull := false
+        inPullbackBear := false
+
+        legUsedBull := false
+        legUsedBear := false
+
+        runHigh := na
+        runLow := na
+
+        retrHighBull := na
+        retrLowBull := na
+
+        retrHighBear := na
+        retrLowBear := na
+
+        retrBodyLowBull := na
+        retrBodyHighBear := na
+
+        array.clear(bullAlignedLower)
+        array.clear(bullAlignedUpper)
+
+        array.clear(bearAlignedLower)
+        array.clear(bearAlignedUpper)
+
+        array.clear(oppBearUpper)
+        array.clear(oppBullLower)
+
+    //==================================================
+    // Store Fair Value Gaps
+    //==================================================
+
+    if _sessionAllowed and newBullFVG
+        array.push(bullAlignedLower, f_bull_lower())
+        array.push(bullAlignedUpper, f_bull_upper())
+
+    if _sessionAllowed and newBearFVG
+        array.push(bearAlignedLower, f_bear_lower())
+        array.push(bearAlignedUpper, f_bear_upper())
+
+    //==================================================
+    // Bullish Bias
+    //==================================================
+
+    if _bias == 1
+        if not inPullbackBull
+            runHigh := na(runHigh) ? high : math.max(runHigh, high)
+
+            bool enteredBullAligned = false
+            int bullSz = array.size(bullAlignedLower)
+
+            if bullSz > 0
+                for i = 0 to bullSz - 1
+                    zl = array.get(bullAlignedLower, i)
+                    zu = array.get(bullAlignedUpper, i)
+
+                    if f_bar_enters_zone(zl, zu)
+                        enteredBullAligned := true
+                        break
+
+            if enteredBullAligned and not legUsedBull
+                inPullbackBull := true
+
+                retrHighBull := runHigh
+                retrLowBull := low
+                retrBodyLowBull := bodyLow
+
+                array.clear(oppBearUpper)
+
+        if inPullbackBull
+            inLeg := true
+
+            retrLowBull := na(retrLowBull) ? low : math.min(retrLowBull, low)
+
+            retrBodyLowBull := na(retrBodyLowBull) ? bodyLow : math.min(retrBodyLowBull, bodyLow)
+
+            // Collect opposing bearish FVGs.
+
+            if _sessionAllowed and newBearFVG
+                array.push(oppBearUpper, f_bear_upper())
+
+            // Invalidate pullback if previous high breaks.
+
+            if not na(retrHighBull) and high > retrHighBull
+                inPullbackBull := false
+                legUsedBull := false
+
+                runHigh := high
+
+                retrHighBull := na
+                retrLowBull := na
+                retrBodyLowBull := na
+
+                array.clear(oppBearUpper)
+
+                inLeg := false
+
+            // Bullish inversion confirmation.
+
+            if inPullbackBull and not legUsedBull and array.size(oppBearUpper) > 0
+                reqCloseAbove = f_array_max_float(oppBearUpper)
+
+                if not na(reqCloseAbove) and close > reqCloseAbove
+                    longTrig := true
+                    legUsedBull := true
+
+                    entry := close
+
+                    sl := retrBodyLowBull - point
+
+                    risk = entry - sl
+
+                    tp := risk > 0 ? entry + risk * rewardRisk : na
+
+                    inPullbackBull := false
+
+                    runHigh := high
+
+                    retrHighBull := na
+                    retrLowBull := na
+                    retrBodyLowBull := na
+
+                    array.clear(oppBearUpper)
+
+                    inLeg := false
+
+    //==================================================
+    // Bearish Bias
+    //==================================================
+
+    if _bias == -1
+        if not inPullbackBear
+            runLow := na(runLow) ? low : math.min(runLow, low)
+
+            bool enteredBearAligned = false
+            int bearSz = array.size(bearAlignedLower)
+
+            if bearSz > 0
+                for i = 0 to bearSz - 1
+                    zl = array.get(bearAlignedLower, i)
+                    zu = array.get(bearAlignedUpper, i)
+
+                    if f_bar_enters_zone(zl, zu)
+                        enteredBearAligned := true
+                        break
+
+            if enteredBearAligned and not legUsedBear
+                inPullbackBear := true
+
+                retrLowBear := runLow
+                retrHighBear := high
+                retrBodyHighBear := bodyHigh
+
+                array.clear(oppBullLower)
+
+        if inPullbackBear
+            inLeg := true
+
+            retrHighBear := na(retrHighBear) ? high : math.max(retrHighBear, high)
+
+            retrBodyHighBear := na(retrBodyHighBear) ? bodyHigh : math.max(retrBodyHighBear, bodyHigh)
+
+            // Collect opposing bullish FVGs.
+
+            if _sessionAllowed and newBullFVG
+                array.push(oppBullLower, f_bull_lower())
+
+            // Invalidate pullback if previous low breaks.
+
+            if not na(retrLowBear) and low < retrLowBear
+                inPullbackBear := false
+                legUsedBear := false
+
+                runLow := low
+
+                retrLowBear := na
+                retrHighBear := na
+                retrBodyHighBear := na
+
+                array.clear(oppBullLower)
+
+                inLeg := false
+
+            // Bearish inversion confirmation.
+
+            if inPullbackBear and not legUsedBear and array.size(oppBullLower) > 0
+                reqCloseBelow = f_array_min_float(oppBullLower)
+
+                if not na(reqCloseBelow) and close < reqCloseBelow
+                    shortTrig := true
+                    legUsedBear := true
+
+                    entry := close
+
+                    sl := retrBodyHighBear + point
+
+                    risk = sl - entry
+
+                    tp := risk > 0 ? entry - risk * rewardRisk : na
+
+                    inPullbackBear := false
+
+                    runLow := low
+
+                    retrLowBear := na
+                    retrHighBear := na
+                    retrBodyHighBear := na
+
+                    array.clear(oppBullLower)
+
+                    inLeg := false
+
+    [inLeg, longTrig, shortTrig, entry, sl, tp]
+
+//==================================================
+// 1m IFVG Entry Engine Only
+//==================================================
+
+[in1, l1, s1, e1, sl1, tp1] = request.security(syminfo.tickerid, "1", f_engine(alignedBias, f_session_allowed()), barmerge.gaps_off, barmerge.lookahead_off)
+
+bool selLong = use1m and l1
+bool selShort = use1m and s1
+
+float selEntry = e1
+float selSL = sl1
+float selTP = tp1
+
+string selTF = "1m"
+
+//==================================================
+// Trade State
+//==================================================
+
+var float activeEntry = na
+var float activeSL = na
+var float activeTP = na
+
+var bool londonTraded = false
+var bool newYorkTraded = false
+var bool asiaTraded = false
+
+//==================================================
+// One Trade per Session
+//==================================================
+
+londonSessionOpen = inLondon and not inLondon[1]
+
+newYorkSessionOpen = inNewYork and not inNewYork[1]
+
+asiaSessionOpen = inAsia and not inAsia[1]
+
+if londonSessionOpen
+    londonTraded := false
+
+if newYorkSessionOpen
+    newYorkTraded := false
+
+if asiaSessionOpen
+    asiaTraded := false
+
+sessionTradeAvailable = (not useLondon and not useNewYork and not useAsia) or (inLondon and not londonTraded) or (inNewYork and not newYorkTraded) or (inAsia and not asiaTraded)
+
+//==================================================
+// Final Entry Conditions
+//==================================================
+
+newLong = selLong and strategy.position_size == 0 and not na(selEntry) and not na(selSL) and not na(selTP) and alignedBias == 1 and sessionAllowed and sessionTradeAvailable and atrEntryFilter
+
+newShort = selShort and strategy.position_size == 0 and not na(selEntry) and not na(selSL) and not na(selTP) and alignedBias == -1 and sessionAllowed and sessionTradeAvailable and atrEntryFilter
+
+//==================================================
+// Persistent Historical Setup Markings
+//==================================================
+
+var int historySetupBar = na
+var int historyDirection = 0
+
+var float historyEntry = na
+var float historySL = na
+var float historyTP = na
+
+var int historySlot = -1
+
+var array<int> historyStarts = array.new_int(3, na)
+var array<float> historyEntries = array.new_float(3, na)
+var array<float> historyStops = array.new_float(3, na)
+var array<float> historyTargets = array.new_float(3, na)
+
+// Record each accepted setup.
+
+if (newLong or newShort) and (na(historySetupBar) or historySetupBar != bar_index)
+    historySetupBar := bar_index
+
+    historyDirection := newLong ? 1 : -1
+
+    historyEntry := selEntry
+    historySL := selSL
+    historyTP := selTP
+
+    historySlot := (historySlot + 1) % 3
+
+    array.set(historyStarts, historySlot, bar_index)
+
+    array.set(historyEntries, historySlot, selEntry)
+
+    array.set(historyStops, historySlot, selSL)
+
+    array.set(historyTargets, historySlot, selTP)
+
+// Calculate historical line segments.
+
+f_history_level(int slot, array<float> levels) =>
+    int start = array.get(historyStarts, slot)
+
+    showMarkers and not na(start) and bar_index > start and bar_index <= start + lineBarsForward ? array.get(levels, slot) : na
+
+bool historicalSetup = showMarkers and not na(historySetupBar) and historySetupBar == bar_index
+
+//==================================================
+// Historical Buy and Sell Markers
+//==================================================
+
+plotshape(historicalSetup and historyDirection == 1, title="Historical Long Setup", style=shape.labelup, location=location.belowbar, color=color.green, text="+S 1m", textcolor=color.white, size=size.tiny)
+
+plotshape(historicalSetup and historyDirection == -1, title="Historical Short Setup", style=shape.labeldown, location=location.abovebar, color=color.red, text="-S 1m", textcolor=color.white, size=size.tiny)
+
+//==================================================
+// Historical Entry, SL and TP Markers
+//==================================================
+
+plot(historicalSetup ? historyEntry : na, "Historical Entry Marker", color=color.white, linewidth=2, style=plot.style_circles)
+
+plot(historicalSetup ? historySL : na, "Historical SL Marker", color=color.red, linewidth=2, style=plot.style_circles)
+
+plot(historicalSetup ? historyTP : na, "Historical TP Marker", color=color.aqua, linewidth=2, style=plot.style_circles)
+
+//==================================================
+// Historical Level Segments - Track 1
+//==================================================
+
+plot(f_history_level(0, historyEntries), "Historical Entry 1", color=color.white, linewidth=2, style=plot.style_linebr)
+
+plot(f_history_level(0, historyStops), "Historical SL 1", color=color.red, linewidth=2, style=plot.style_linebr)
+
+plot(f_history_level(0, historyTargets), "Historical TP 1", color=color.aqua, linewidth=2, style=plot.style_linebr)
+
+//==================================================
+// Historical Level Segments - Track 2
+//==================================================
+
+plot(f_history_level(1, historyEntries), "Historical Entry 2", color=color.white, linewidth=2, style=plot.style_linebr)
+
+plot(f_history_level(1, historyStops), "Historical SL 2", color=color.red, linewidth=2, style=plot.style_linebr)
+
+plot(f_history_level(1, historyTargets), "Historical TP 2", color=color.aqua, linewidth=2, style=plot.style_linebr)
+
+//==================================================
+// Historical Level Segments - Track 3
+//==================================================
+
+plot(f_history_level(2, historyEntries), "Historical Entry 3", color=color.white, linewidth=2, style=plot.style_linebr)
+
+plot(f_history_level(2, historyStops), "Historical SL 3", color=color.red, linewidth=2, style=plot.style_linebr)
+
+plot(f_history_level(2, historyTargets), "Historical TP 3", color=color.aqua, linewidth=2, style=plot.style_linebr)
+
+//==================================================
+// Long Entries
+//==================================================
+
+if newLong
+    qty = f_qty_from_risk(selEntry, selSL)
+
+    activeEntry := selEntry
+    activeSL := selSL
+    activeTP := selTP
+
+    if inLondon
+        londonTraded := true
+
+    if inNewYork
+        newYorkTraded := true
+
+    if inAsia
+        asiaTraded := true
+
+    strategy.entry("Long", strategy.long, qty=qty)
+
+    strategy.exit("Long Exit", from_entry="Long", stop=activeSL, limit=activeTP)
+
+    if showMarkers and showRecentDrawings
+        line.new(bar_index, activeEntry, bar_index + lineBarsForward, activeEntry, color=color.white, width=2)
+
+        line.new(bar_index, activeSL, bar_index + lineBarsForward, activeSL, color=color.red, width=2)
+
+        line.new(bar_index, activeTP, bar_index + lineBarsForward, activeTP, color=color.aqua, width=2)
+
+        label.new(bar_index + lineBarsForward + 1, activeEntry, "+S " + selTF, style=label.style_label_left, textcolor=color.white, color=color.new(color.black, 100))
+
+        label.new(bar_index + lineBarsForward + 1, activeSL, "SL", style=label.style_label_left, textcolor=color.red, color=color.new(color.black, 100))
+
+        label.new(bar_index + lineBarsForward + 1, activeTP, "TP", style=label.style_label_left, textcolor=color.aqua, color=color.new(color.black, 100))
+
+//==================================================
+// Short Entries
+//==================================================
+
+if newShort
+    qty = f_qty_from_risk(selEntry, selSL)
+
+    activeEntry := selEntry
+    activeSL := selSL
+    activeTP := selTP
+
+    if inLondon
+        londonTraded := true
+
+    if inNewYork
+        newYorkTraded := true
+
+    if inAsia
+        asiaTraded := true
+
+    strategy.entry("Short", strategy.short, qty=qty)
+
+    strategy.exit("Short Exit", from_entry="Short", stop=activeSL, limit=activeTP)
+
+    if showMarkers and showRecentDrawings
+        line.new(bar_index, activeEntry, bar_index + lineBarsForward, activeEntry, color=color.white, width=2)
+
+        line.new(bar_index, activeSL, bar_index + lineBarsForward, activeSL, color=color.red, width=2)
+
+        line.new(bar_index, activeTP, bar_index + lineBarsForward, activeTP, color=color.aqua, width=2)
+
+        label.new(bar_index + lineBarsForward + 1, activeEntry, "-S " + selTF, style=label.style_label_left, textcolor=color.white, color=color.new(color.black, 100))
+
+        label.new(bar_index + lineBarsForward + 1, activeSL, "SL", style=label.style_label_left, textcolor=color.red, color=color.new(color.black, 100))
+
+        label.new(bar_index + lineBarsForward + 1, activeTP, "TP", style=label.style_label_left, textcolor=color.aqua, color=color.new(color.black, 100))
+
+//==================================================
+// Active Trade Management - Fixed SL and TP
+//==================================================
+
+if strategy.position_size > 0
+    strategy.exit("Long Exit", from_entry="Long", stop=activeSL, limit=activeTP)
+
+if strategy.position_size < 0
+    strategy.exit("Short Exit", from_entry="Short", stop=activeSL, limit=activeTP)
+
+if strategy.position_size == 0 and not newLong and not newShort
+    activeEntry := na
+    activeSL := na
+    activeTP := na
